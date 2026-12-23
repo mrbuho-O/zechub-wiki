@@ -5,8 +5,11 @@
 // `img` renderer swaps such an image for a local copy when one exists. This script creates those copies.
 //
 //   node scripts/mirror-content-images.mjs            # check only: list images that still need a copy (exit 1 if any)
+//   node scripts/mirror-content-images.mjs --check-local  # only check explicit /content-images/ paths, with no writes
 //   node scripts/mirror-content-images.mjs --write    # download, convert to webp and save the missing ones
 //   node scripts/mirror-content-images.mjs --write --force   # also redo copies that already exist
+//
+// Check and write modes also report missing /content-images/ files. Supply those separately: the URL gives no source to download.
 //
 // Run it on a machine with internet access. Optional: set GITHUB_TOKEN to avoid the anonymous GitHub API rate limit
 // (the token is only ever sent to api.github.com).
@@ -46,12 +49,21 @@ export function mirrorName(url) {
 }
 
 // Image URLs written in a markdown file: ![alt](src "title") and <img src="...">, resolved against the file's folder.
-export function imageUrlsIn(markdown, mdPath) {
+export function imageUrlsIn(markdown, mdPath, local = new Set()) {
   const found = new Set();
   const base = new URL(`https://raw.githubusercontent.com/${OWNER}/${REPO}/${BRANCH}/${mdPath}`);
   const add = (raw) => {
     const src = String(raw || "").trim().replace(/^<|>$/g, "");
     if (!src || src.startsWith("data:") || src.startsWith("#")) return;
+    if (src.startsWith("/content-images/")) {
+      const file = src.slice("/content-images/".length).split(/[?#]/, 1)[0];
+      try {
+        local.add(decodeURIComponent(file));
+      } catch {
+        local.add(file);
+      }
+      return;
+    }
     try {
       const url = new URL(src, base).toString();
       if (url.startsWith(RAW_PREFIX)) found.add(url);
@@ -62,6 +74,25 @@ export function imageUrlsIn(markdown, mdPath) {
   for (const m of markdown.matchAll(/!\[[^\]]*\]\(\s*(<[^>]+>|[^\s)]+)/g)) add(m[1]);
   for (const m of markdown.matchAll(/<img\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']/gi)) add(m[1]);
   return found;
+}
+
+// Only compare names. Never fetch a page's local URL or use it as a filesystem path.
+export async function checkLocalImages(pages, dir) {
+  if (!pages.size) return true;
+  const entries = await fs.readdir(dir, { withFileTypes: true, recursive: true });
+  const files = new Set(
+    entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => path.relative(dir, path.join(entry.parentPath, entry.name)).split(path.sep).join("/")),
+  );
+  let complete = true;
+  for (const [file, page] of pages) {
+    if (!files.has(file)) {
+      console.warn(`  missing: /content-images/${file} in ${page}`);
+      complete = false;
+    }
+  }
+  return complete;
 }
 
 const hasSignature = (buf) =>
@@ -89,6 +120,8 @@ async function pool(items, worker) {
 
 async function main() {
   const args = new Set(process.argv.slice(2));
+  const localOnly = args.has("--check-local");
+  if (localOnly && (args.has("--write") || args.has("--force"))) throw new Error("--check-local is read-only");
   const write = args.has("--write");
   const force = args.has("--force");
 
@@ -97,24 +130,37 @@ async function main() {
   if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
   const treeUrl = `https://api.github.com/repos/${OWNER}/${REPO}/git/trees/${BRANCH}?recursive=1`;
   const tree = JSON.parse((await fetchLimited(treeUrl, 40 * 1024 * 1024, headers)).toString("utf8"));
+  if (localOnly && tree.truncated) throw new Error("Cannot verify all pages with a truncated tree.");
   if (tree.truncated) console.warn("Warning: the repository tree was truncated; some pages may be missing from this run.");
   const mdFiles = (tree.tree || []).filter((n) => n.type === "blob" && /^site\/.+\.md$/i.test(n.path)).map((n) => n.path);
+  if (localOnly && !mdFiles.length) throw new Error("No markdown files to check.");
   console.log(`Scanning ${mdFiles.length} markdown files...`);
 
   // 2. Every image they use that the CSP would block.
+  let skipped = 0;
+  const localPages = new Map(); // local filename -> one page that needs it
   const wanted = new Map(); // mirror name -> source url
   await pool(mdFiles, async (mdPath) => {
     try {
       const url = `https://raw.githubusercontent.com/${OWNER}/${REPO}/${BRANCH}/${mdPath.split("/").map(encodeURIComponent).join("/")}`;
       const md = (await fetchLimited(url, MAX_MD_BYTES)).toString("utf8");
-      for (const src of imageUrlsIn(md, mdPath)) {
+      const local = new Set();
+      for (const src of imageUrlsIn(md, mdPath, local)) {
         const name = mirrorName(src);
         if (name && !wanted.has(name)) wanted.set(name, src);
       }
+      for (const file of local) if (!localPages.has(file)) localPages.set(file, mdPath);
     } catch (e) {
+      skipped++;
       console.warn(`  skipped ${mdPath}: ${e.message}`);
     }
   });
+
+  if (localOnly) {
+    const complete = await checkLocalImages(localPages, outDir);
+    console.log(`Distinct local paths: ${localPages.size}. Pages skipped: ${skipped}.`);
+    process.exit(complete && !skipped ? 0 : 1);
+  }
 
   // 3. Which copies are missing.
   await fs.mkdir(outDir, { recursive: true });
@@ -127,7 +173,8 @@ async function main() {
   if (!write) {
     for (const [name, src] of todo) console.log(`  missing: ${name}\n           ${src}`);
     if (todo.length) console.log("\nRun again with --write to create them.");
-    process.exit(todo.length ? 1 : 0);
+    const complete = await checkLocalImages(localPages, outDir);
+    process.exit(todo.length || !complete ? 1 : 0);
   }
 
   // 4. Download, re-encode, save. (sharp is loaded only here, so the check mode needs nothing but Node.)
@@ -154,7 +201,8 @@ async function main() {
     }
   });
   console.log(`Done: ${ok} saved, ${failed} failed.`);
-  process.exit(failed ? 1 : 0);
+  const complete = await checkLocalImages(localPages, outDir);
+  process.exit(failed || !complete ? 1 : 0);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();
